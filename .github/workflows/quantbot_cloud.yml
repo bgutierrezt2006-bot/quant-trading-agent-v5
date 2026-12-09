@@ -1,17 +1,12 @@
 name: QuantBot V5.5 Autonomous Cloud Runner
 
 on:
-  schedule:
-    # Turno Mañana NY (Lunes a Viernes 13:00 UTC = 09:00 AM EDT)
-    - cron: '0 13 * * 1-5'
-    # Turno Tarde NY (Lunes a Viernes 17:00 UTC = 13:00 PM EDT)
-    - cron: '0 17 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
         description: 'Modo de ejecucion (live o --test-once)'
-        required: true
-        default: '--test-once'
+        required: false
+        default: 'live'
 
 permissions:
   contents: write
@@ -19,7 +14,7 @@ permissions:
 jobs:
   run-quantbot:
     runs-on: ubuntu-latest
-    timeout-minutes: 250
+    timeout-minutes: 265
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

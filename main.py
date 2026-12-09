@@ -2,7 +2,7 @@ import os
 import sys
 import time
 import asyncio
-from datetime import datetime
+from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 import schedule
 from logger import logger
@@ -12,6 +12,7 @@ from realtime_stream import RealTimeTradingEngine
 from notifier import DiscordNotifier
 
 ACTIVE_WATCHLIST = ["MSFT", "AAPL", "GOOGL", "AVGO"]
+NY_TZ = ZoneInfo("America/New_York")
 
 
 def parse_max_runtime_minutes() -> float | None:
@@ -127,6 +128,41 @@ def run_diagnostic_once():
     logger.info("✅ Diagnóstico V5.5 Cloud & Telemetry completado con éxito.")
 
 
+def notify_market_closed_on_start(now_ny: datetime):
+    """Envía un aviso breve a Discord cuando el mercado está cerrado al iniciar y omite la sesión."""
+    msg = "Mercado cerrado al iniciar — sesión omitida"
+    logger.info(f"🌙 {msg} ({now_ny.strftime('%Y-%m-%d %H:%M:%S')} NY).")
+    notifier = DiscordNotifier()
+    if notifier.enabled:
+        notifier.send_embed(
+            title=f"🌙 {msg}",
+            description=f"{msg} (`{now_ny.strftime('%Y-%m-%d %H:%M')} NY`).",
+            color=0x95A5A6
+        )
+
+
+async def wait_until_ny_market_open(start_time: float, max_runtime_minutes: float | None = None):
+    """Espera activamente en un bucle asíncrono (cada 15s) hasta las 09:30 AM hora de Nueva York."""
+    while True:
+        now_ny = datetime.now(NY_TZ)
+        if now_ny.time() >= dtime(9, 30):
+            logger.info(
+                f"🔔 [PRE-OPEN NY] Apertura 09:30 AM NY alcanzada ({now_ny.strftime('%H:%M:%S')} NY). "
+                "Iniciando operativa en vivo..."
+            )
+            return
+
+        if max_runtime_minutes and ((time.time() - start_time) / 60.0) >= max_runtime_minutes:
+            logger.info("⏰ [CLOUD RUNNER] Tiempo máximo alcanzado durante espera pre-apertura. Finalizando limpiamente...")
+            sys.exit(0)
+
+        logger.info(
+            f"⏳ [PRE-OPEN NY] Hora actual: {now_ny.strftime('%H:%M:%S')} NY. "
+            "Esperando apertura de las 09:30 AM NY (próximo chequeo en 15s)..."
+        )
+        await asyncio.sleep(15)
+
+
 def main():
     logger.info("==================================================================")
     logger.info("🤖 AGENTE DE TRADING CUANTITATIVO AUTÓNOMO - VERSIÓN 5.5 TELEMETRY")
@@ -141,8 +177,38 @@ def main():
     if max_runtime_minutes:
         logger.info(f"⏳ [CLOUD RUNNER] Límite de sesión activo: {max_runtime_minutes:.0f} minutos.")
 
+    now_ny = datetime.now(NY_TZ)
+
+    # Si ya cerró después de las 16:00 PM NY o es fin de semana, avisar a Discord y terminar limpiamente
+    if now_ny.weekday() >= 5 or now_ny.time() >= dtime(16, 0):
+        notify_market_closed_on_start(now_ny)
+        return
+
     executor = AlpacaExecutor()
-    refresh_autonomous_watchlist()
+
+    # Si inicia en modo live entre las 09:00 y las 09:29 AM NY: ejecutar escáner matutino y esperar hasta 09:30 AM NY
+    if dtime(9, 0) <= now_ny.time() < dtime(9, 30):
+        logger.info(
+            f"🌅 [PRE-OPEN NY] Inicio detectado entre 09:00 y 09:29 AM NY ({now_ny.strftime('%H:%M:%S')} NY). "
+            "Ejecutando escáner matutino y aguardando apertura..."
+        )
+        refresh_autonomous_watchlist()
+        asyncio.run(wait_until_ny_market_open(start_time, max_runtime_minutes))
+
+        # Breve margen de sincronización con el reloj del servidor de Alpaca tras dar las 09:30:00 NY
+        for _ in range(4):
+            if executor.is_market_open():
+                break
+            time.sleep(5)
+
+        if not executor.is_market_open():
+            notify_market_closed_on_start(datetime.now(NY_TZ))
+            return
+    else:
+        if not executor.is_market_open():
+            notify_market_closed_on_start(now_ny)
+            return
+        refresh_autonomous_watchlist()
 
     # Programar escaneo diario antes de la apertura de NY
     schedule.every().day.at("09:00").do(refresh_autonomous_watchlist)
@@ -177,10 +243,17 @@ def main():
                 continue
 
             if executor.is_market_open():
+                if max_runtime_minutes:
+                    remaining_min = max(1.0, max_runtime_minutes - ((time.time() - start_time) / 60.0))
+                    os.environ["MAX_RUNTIME_MINUTES"] = str(remaining_min)
                 logger.info("🟢 Mercado ABIERTO. Conectando Motor WebSocket Continuo V5.5...")
                 engine = RealTimeTradingEngine(ACTIVE_WATCHLIST)
                 asyncio.run(engine.start_session())
                 logger.info("⏸️ Sesión de WebSockets finalizada. Volviendo a modo vigilia...")
+
+                if max_runtime_minutes and ((time.time() - start_time) / 60.0) >= (max_runtime_minutes - 0.5):
+                    logger.info("⏰ [CLOUD RUNNER] Tiempo máximo de sesión completado. Finalizando limpiamente con código 0...")
+                    sys.exit(0)
 
                 # Si el mercado cerró durante la sesión en Cloud Runner, terminar limpiamente
                 if max_runtime_minutes and not executor.is_market_open():
